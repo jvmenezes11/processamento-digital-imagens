@@ -1,492 +1,643 @@
 """
-Módulo de Processamento Digital de Imagens
-Implementa operações aritméticas, lógicas, transformações de intensidade,
-filtragem espacial e operações morfológicas.
-
-Todas as funções recebem e retornam arrays numpy (dtype=uint8).
-Imagens podem ser em escala de cinza (2D: H x W) ou RGB (3D: H x W x 3).
+Processamento Digital de Imagens - processing.py
+Implementado com PIL e Python puro, SEM numpy.
 """
 
-import numpy as np
 from PIL import Image
-from scipy import ndimage
+import math
+import io
 
 
-# ----------------------------------------------------------------------
-# 1) LEITURA / ESCRITA DE IMAGENS
-# ----------------------------------------------------------------------
-def load_image(path):
-    """Lê uma imagem (BMP, JPG, PNG, ...) e retorna um array numpy uint8."""
-    img = Image.open(path)
-    # Converte paletas / RGBA para RGB ou L (mantém grayscale se já for L)
-    if img.mode in ("RGBA", "P", "CMYK"):
-        img = img.convert("RGB")
-    elif img.mode not in ("L", "RGB"):
-        img = img.convert("RGB")
-    return np.array(img)
+# ─────────────────────────────────────────────
+# UTILITÁRIOS INTERNOS
+# ─────────────────────────────────────────────
+
+def _clamp(value, lo=0, hi=255):
+    """Limita um valor entre lo e hi (trata overflow e underflow)."""
+    return max(lo, min(hi, int(value)))
 
 
-def save_image(array, path):
-    """Salva um array numpy uint8 como arquivo de imagem."""
-    array = np.clip(array, 0, 255).astype(np.uint8)
-    Image.fromarray(array).save(path)
+def _load_pixels(img):
+    """Retorna lista plana de pixels de uma imagem PIL."""
+    return list(img.getdata())
 
 
-def array_to_pil(array):
-    array = np.clip(array, 0, 255).astype(np.uint8)
-    return Image.fromarray(array)
+def _save_pixels(pixels, size, mode):
+    """Cria imagem PIL a partir de lista de pixels."""
+    out = Image.new(mode, size)
+    out.putdata(pixels)
+    return out
 
 
-# ----------------------------------------------------------------------
-# Utilidades internas
-# ----------------------------------------------------------------------
-def _to_gray_2d(img):
-    """Garante que a imagem esteja em escala de cinza 2D."""
-    if img.ndim == 3:
-        return rgb_to_gray(img)
+def _ensure_rgb(img):
+    if img.mode == 'RGBA':
+        img = img.convert('RGB')
+    if img.mode != 'RGB':
+        img = img.convert('RGB')
     return img
 
 
-def _match_sizes(img1, img2):
-    """Redimensiona img2 para o tamanho de img1, se necessário.
-    Também ajusta o número de canais (gray <-> RGB)."""
-    h1, w1 = img1.shape[0], img1.shape[1]
-    if (img2.shape[0], img2.shape[1]) != (h1, w1):
-        pil2 = array_to_pil(img2).resize((w1, h1))
-        img2 = np.array(pil2)
+def _ensure_gray(img):
+    if img.mode != 'L':
+        img = img.convert('L')
+    return img
 
-    # ajustar canais
-    if img1.ndim == 3 and img2.ndim == 2:
-        img2 = np.stack([img2] * 3, axis=-1)
-    elif img1.ndim == 2 and img2.ndim == 3:
-        img2 = rgb_to_gray(img2)
+
+def _match_size(img1, img2):
+    """Redimensiona img2 para o tamanho de img1 se necessário."""
+    if img2.size != img1.size:
+        img2 = img2.resize(img1.size, Image.LANCZOS)
     return img2
 
 
-def _apply_per_channel(func, img, *args, **kwargs):
-    """Aplica uma função 2D em cada canal de uma imagem RGB."""
-    if img.ndim == 2:
-        return func(img, *args, **kwargs)
-    channels = [func(img[:, :, c], *args, **kwargs) for c in range(img.shape[2])]
-    return np.stack(channels, axis=-1)
+def _match_mode(img1, img2):
+    """Garante que img2 tenha o mesmo modo de img1."""
+    if img2.mode != img1.mode:
+        img2 = img2.convert(img1.mode)
+    return img2
 
 
-# ----------------------------------------------------------------------
+def _prepare_pair(img1, img2):
+    img2 = _match_size(img1, img2)
+    img2 = _match_mode(img1, img2)
+    return img2
+
+
+# ─────────────────────────────────────────────
+# 1) LEITURA E ESCRITA
+# ─────────────────────────────────────────────
+
+def load_image(path):
+    """Lê imagem (BMP, JPG, PNG) e retorna PIL Image em RGB ou L."""
+    img = Image.open(path)
+    if img.mode in ('RGBA', 'P', 'CMYK', 'LA'):
+        img = img.convert('RGB')
+    return img
+
+
+def save_image(img, path, quality=95):
+    """Salva imagem PIL em arquivo."""
+    if path.lower().endswith(('.jpg', '.jpeg')):
+        if img.mode != 'RGB':
+            img = img.convert('RGB')
+        img.save(path, quality=quality)
+    else:
+        img.save(path)
+
+
+def pil_to_display(img, max_size=(280, 280)):
+    """Retorna cópia redimensionada para exibição na GUI."""
+    thumb = img.copy()
+    thumb.thumbnail(max_size, Image.LANCZOS)
+    return thumb
+
+
+# ─────────────────────────────────────────────
 # 2) OPERAÇÕES ARITMÉTICAS
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+
 def add_images(img1, img2):
-    """a) Soma de duas imagens, com tratamento de OVERFLOW (saturação em 255)."""
-    img2 = _match_sizes(img1, img2)
-    result = img1.astype(np.int32) + img2.astype(np.int32)
-    return np.clip(result, 0, 255).astype(np.uint8)
+    """a) Soma pixel a pixel com saturação em 255 (overflow)."""
+    img2 = _prepare_pair(img1, img2)
+    p1 = _load_pixels(img1)
+    p2 = _load_pixels(img2)
+    if img1.mode == 'RGB':
+        result = [(_clamp(a[0]+b[0]), _clamp(a[1]+b[1]), _clamp(a[2]+b[2]))
+                  for a, b in zip(p1, p2)]
+    else:
+        result = [_clamp(a+b) for a, b in zip(p1, p2)]
+    return _save_pixels(result, img1.size, img1.mode)
 
 
 def add_constant(img, value):
-    """b) Soma de constante (aumento de brilho), trata OVERFLOW."""
-    result = img.astype(np.int32) + int(value)
-    return np.clip(result, 0, 255).astype(np.uint8)
+    """b) Soma constante (brilho+), trata overflow."""
+    value = int(value)
+    p = _load_pixels(img)
+    if img.mode == 'RGB':
+        result = [(_clamp(px[0]+value), _clamp(px[1]+value), _clamp(px[2]+value))
+                  for px in p]
+    else:
+        result = [_clamp(px+value) for px in p]
+    return _save_pixels(result, img.size, img.mode)
 
 
 def sub_images(img1, img2):
-    """c) Subtração de duas imagens, com tratamento de UNDERFLOW (saturação em 0)."""
-    img2 = _match_sizes(img1, img2)
-    result = img1.astype(np.int32) - img2.astype(np.int32)
-    return np.clip(result, 0, 255).astype(np.uint8)
+    """c) Subtração pixel a pixel com saturação em 0 (underflow)."""
+    img2 = _prepare_pair(img1, img2)
+    p1 = _load_pixels(img1)
+    p2 = _load_pixels(img2)
+    if img1.mode == 'RGB':
+        result = [(_clamp(a[0]-b[0]), _clamp(a[1]-b[1]), _clamp(a[2]-b[2]))
+                  for a, b in zip(p1, p2)]
+    else:
+        result = [_clamp(a-b) for a, b in zip(p1, p2)]
+    return _save_pixels(result, img1.size, img1.mode)
 
 
 def sub_constant(img, value):
-    """d) Subtração de constante (diminui brilho), trata UNDERFLOW."""
-    result = img.astype(np.int32) - int(value)
-    return np.clip(result, 0, 255).astype(np.uint8)
+    """d) Subtração constante (brilho-), trata underflow."""
+    value = int(value)
+    p = _load_pixels(img)
+    if img.mode == 'RGB':
+        result = [(_clamp(px[0]-value), _clamp(px[1]-value), _clamp(px[2]-value))
+                  for px in p]
+    else:
+        result = [_clamp(px-value) for px in p]
+    return _save_pixels(result, img.size, img.mode)
 
 
 def mul_constant(img, value):
-    """e) Multiplicação por constante (aumenta/diminui contraste),
-    trata OVERFLOW e UNDERFLOW."""
-    result = img.astype(np.float64) * float(value)
-    return np.clip(result, 0, 255).astype(np.uint8)
+    """e) Multiplicação por constante (contraste), trata overflow e underflow."""
+    value = float(value)
+    p = _load_pixels(img)
+    if img.mode == 'RGB':
+        result = [(_clamp(px[0]*value), _clamp(px[1]*value), _clamp(px[2]*value))
+                  for px in p]
+    else:
+        result = [_clamp(px*value) for px in p]
+    return _save_pixels(result, img.size, img.mode)
 
 
 def div_constant(img, value):
-    """f) Divisão por constante (aumenta/diminui contraste),
-    trata OVERFLOW e UNDERFLOW."""
-    value = float(value)
-    if value == 0:
-        value = 1e-6
-    result = img.astype(np.float64) / value
-    return np.clip(result, 0, 255).astype(np.uint8)
+    """f) Divisão por constante (contraste), trata overflow e underflow."""
+    value = float(value) if float(value) != 0 else 1e-6
+    p = _load_pixels(img)
+    if img.mode == 'RGB':
+        result = [(_clamp(px[0]/value), _clamp(px[1]/value), _clamp(px[2]/value))
+                  for px in p]
+    else:
+        result = [_clamp(px/value) for px in p]
+    return _save_pixels(result, img.size, img.mode)
 
 
-# ----------------------------------------------------------------------
-# 5) CONVERSÃO RGB -> ESCALA DE CINZA
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# 5) RGB → ESCALA DE CINZA
+# ─────────────────────────────────────────────
+
 def rgb_to_gray(img):
-    """Converte uma imagem RGB para escala de cinza usando
-    a fórmula de luminosidade: 0.299R + 0.587G + 0.114B"""
-    if img.ndim == 2:
-        return img.copy()
-    r = img[:, :, 0].astype(np.float64)
-    g = img[:, :, 1].astype(np.float64)
-    b = img[:, :, 2].astype(np.float64)
-    gray = 0.299 * r + 0.587 * g + 0.114 * b
-    return np.clip(gray, 0, 255).astype(np.uint8)
+    """Converte RGB para escala de cinza: 0.299R + 0.587G + 0.114B"""
+    img = _ensure_rgb(img)
+    p = _load_pixels(img)
+    result = [_clamp(0.299*px[0] + 0.587*px[1] + 0.114*px[2]) for px in p]
+    return _save_pixels(result, img.size, 'L')
 
 
-# ----------------------------------------------------------------------
-# 6 e 7) ESPELHAMENTO (FLIP)
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# 6 e 7) FLIP
+# ─────────────────────────────────────────────
+
 def flip_horizontal(img):
-    """Inverte a imagem da esquerda para a direita (flip left-right)."""
-    return np.fliplr(img).copy()
+    """Inverte da esquerda para a direita."""
+    return img.transpose(Image.FLIP_LEFT_RIGHT)
 
 
 def flip_vertical(img):
-    """Inverte a imagem de cima para baixo (flip up-down)."""
-    return np.flipud(img).copy()
+    """Inverte de cima para baixo."""
+    return img.transpose(Image.FLIP_TOP_BOTTOM)
 
 
-# ----------------------------------------------------------------------
-# 8) DIFERENÇA ENTRE DUAS IMAGENS
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# 8) DIFERENÇA ENTRE IMAGENS
+# ─────────────────────────────────────────────
+
 def diff_images(img1, img2):
-    """Diferença absoluta entre duas imagens: |img1 - img2|"""
-    img2 = _match_sizes(img1, img2)
-    result = np.abs(img1.astype(np.int32) - img2.astype(np.int32))
-    return np.clip(result, 0, 255).astype(np.uint8)
+    """Diferença absoluta: |img1 - img2|"""
+    img2 = _prepare_pair(img1, img2)
+    p1 = _load_pixels(img1)
+    p2 = _load_pixels(img2)
+    if img1.mode == 'RGB':
+        result = [(abs(a[0]-b[0]), abs(a[1]-b[1]), abs(a[2]-b[2]))
+                  for a, b in zip(p1, p2)]
+    else:
+        result = [abs(a-b) for a, b in zip(p1, p2)]
+    return _save_pixels(result, img1.size, img1.mode)
 
 
-# ----------------------------------------------------------------------
-# 9 e 10) COMBINAÇÃO LINEAR (BLENDING e MÉDIA)
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# 9 e 10) BLENDING E MÉDIA
+# ─────────────────────────────────────────────
+
 def blend_images(img1, img2, alpha):
-    """Combinação linear (blending): result = alpha*img1 + (1-alpha)*img2
-    alpha entre 0 e 1."""
-    img2 = _match_sizes(img1, img2)
+    """Combinação linear: alpha*img1 + (1-alpha)*img2"""
     alpha = float(alpha)
-    result = alpha * img1.astype(np.float64) + (1 - alpha) * img2.astype(np.float64)
-    return np.clip(result, 0, 255).astype(np.uint8)
+    img2 = _prepare_pair(img1, img2)
+    p1 = _load_pixels(img1)
+    p2 = _load_pixels(img2)
+    if img1.mode == 'RGB':
+        result = [(_clamp(alpha*a[0]+(1-alpha)*b[0]),
+                   _clamp(alpha*a[1]+(1-alpha)*b[1]),
+                   _clamp(alpha*a[2]+(1-alpha)*b[2]))
+                  for a, b in zip(p1, p2)]
+    else:
+        result = [_clamp(alpha*a+(1-alpha)*b) for a, b in zip(p1, p2)]
+    return _save_pixels(result, img1.size, img1.mode)
 
 
 def average_images(img1, img2):
-    """Combinação linear: média simples de duas imagens (alpha = 0.5)."""
+    """Média simples das duas imagens (alpha=0.5)."""
     return blend_images(img1, img2, 0.5)
 
 
-# ----------------------------------------------------------------------
-# 11) OPERAÇÕES LÓGICAS (apenas imagens binárias)
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# 11) OPERAÇÕES LÓGICAS (imagens binárias)
+# ─────────────────────────────────────────────
+
 def to_binary(img, threshold=127):
-    """Converte uma imagem (em cinza) para binária (0 ou 255)."""
-    gray = _to_gray_2d(img)
-    bin_img = np.where(gray >= threshold, 255, 0).astype(np.uint8)
-    return bin_img
+    """Converte imagem para binária (0 ou 255)."""
+    gray = _ensure_gray(img)
+    p = _load_pixels(gray)
+    result = [255 if px >= threshold else 0 for px in p]
+    return _save_pixels(result, img.size, 'L')
 
 
 def logic_and(img1, img2, threshold=127):
     b1 = to_binary(img1, threshold)
-    b2 = to_binary(_match_sizes(b1, img2), threshold)
-    result = np.bitwise_and(b1, b2)
-    return result.astype(np.uint8)
+    b2 = to_binary(_match_size(img1, img2), threshold)
+    p1 = _load_pixels(b1)
+    p2 = _load_pixels(b2)
+    result = [255 if (a == 255 and b == 255) else 0 for a, b in zip(p1, p2)]
+    return _save_pixels(result, img1.size, 'L')
 
 
 def logic_or(img1, img2, threshold=127):
     b1 = to_binary(img1, threshold)
-    b2 = to_binary(_match_sizes(b1, img2), threshold)
-    result = np.bitwise_or(b1, b2)
-    return result.astype(np.uint8)
+    b2 = to_binary(_match_size(img1, img2), threshold)
+    p1 = _load_pixels(b1)
+    p2 = _load_pixels(b2)
+    result = [255 if (a == 255 or b == 255) else 0 for a, b in zip(p1, p2)]
+    return _save_pixels(result, img1.size, 'L')
 
 
 def logic_xor(img1, img2, threshold=127):
     b1 = to_binary(img1, threshold)
-    b2 = to_binary(_match_sizes(b1, img2), threshold)
-    result = np.bitwise_xor(b1, b2)
-    return result.astype(np.uint8)
+    b2 = to_binary(_match_size(img1, img2), threshold)
+    p1 = _load_pixels(b1)
+    p2 = _load_pixels(b2)
+    result = [255 if (a != b) else 0 for a, b in zip(p1, p2)]
+    return _save_pixels(result, img1.size, 'L')
 
 
 def logic_not(img, threshold=127):
-    b1 = to_binary(img, threshold)
-    return np.bitwise_not(b1).astype(np.uint8)  # 255 - b1, mas mantém 0/255
+    b = to_binary(img, threshold)
+    p = _load_pixels(b)
+    result = [0 if px == 255 else 255 for px in p]
+    return _save_pixels(result, img.size, 'L')
 
 
-# ----------------------------------------------------------------------
-# 12) LIMIARIZAÇÃO (THRESHOLDING)
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# 12) LIMIARIZAÇÃO
+# ─────────────────────────────────────────────
+
 def threshold_image(img, threshold=127):
-    """Aplica limiarização: pixel >= threshold -> 255, caso contrário -> 0."""
-    gray = _to_gray_2d(img)
-    return np.where(gray >= threshold, 255, 0).astype(np.uint8)
+    """pixel >= threshold → 255, senão → 0"""
+    return to_binary(img, threshold)
 
 
-# ----------------------------------------------------------------------
-# 13) NEGATIVO DA IMAGEM
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+# 13) NEGATIVO
+# ─────────────────────────────────────────────
+
 def negative_image(img):
     """Negativo: s = 255 - r"""
-    return (255 - img.astype(np.int32)).astype(np.uint8)
+    p = _load_pixels(img)
+    if img.mode == 'RGB':
+        result = [(255-px[0], 255-px[1], 255-px[2]) for px in p]
+    else:
+        result = [255-px for px in p]
+    return _save_pixels(result, img.size, img.mode)
 
 
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # 14) EQUALIZAÇÃO DE HISTOGRAMA
-# ----------------------------------------------------------------------
-def _equalize_channel(channel):
-    hist, _ = np.histogram(channel.flatten(), bins=256, range=(0, 255))
-    cdf = hist.cumsum()
-    cdf_masked = np.ma.masked_equal(cdf, 0)
-    cdf_min = cdf_masked.min()
-    total = channel.size
-    cdf_normalized = (cdf_masked - cdf_min) * 255.0 / (total - cdf_min)
-    cdf_final = np.ma.filled(cdf_normalized, 0).astype(np.uint8)
-    return cdf_final[channel]
-
-
-def equalize_histogram(img):
-    """Equalização de histograma. Para RGB, aplica em cada canal."""
-    return _apply_per_channel(_equalize_channel, img)
-
+# ─────────────────────────────────────────────
 
 def get_histogram(img):
-    """Retorna o histograma (256 valores) da versão em cinza da imagem."""
-    gray = _to_gray_2d(img)
-    hist, _ = np.histogram(gray.flatten(), bins=256, range=(0, 255))
+    """Retorna lista de 256 valores (histograma da imagem em cinza)."""
+    gray = _ensure_gray(img)
+    p = _load_pixels(gray)
+    hist = [0] * 256
+    for px in p:
+        hist[px] += 1
     return hist
 
 
-# ----------------------------------------------------------------------
-# 15) FILTROS PASSA-BAIXA: MAX, MIN, MEAN
-# ----------------------------------------------------------------------
-def _max_filter_2d(img, ksize):
-    return ndimage.maximum_filter(img, size=ksize, mode="reflect")
+def equalize_histogram(img):
+    """Equalização de histograma para imagem em escala de cinza."""
+    gray = _ensure_gray(img)
+    p = _load_pixels(gray)
+    total = len(p)
+
+    hist = [0] * 256
+    for px in p:
+        hist[px] += 1
+
+    cdf = [0] * 256
+    cdf[0] = hist[0]
+    for i in range(1, 256):
+        cdf[i] = cdf[i-1] + hist[i]
+
+    cdf_min = next((c for c in cdf if c > 0), 0)
+
+    lut = [0] * 256
+    for i in range(256):
+        if total - cdf_min > 0:
+            lut[i] = _clamp(round((cdf[i] - cdf_min) * 255 / (total - cdf_min)))
+        else:
+            lut[i] = 0
+
+    result = [lut[px] for px in p]
+    return _save_pixels(result, img.size, 'L')
 
 
-def _min_filter_2d(img, ksize):
-    return ndimage.minimum_filter(img, size=ksize, mode="reflect")
+# ─────────────────────────────────────────────
+# KERNEL HELPERS
+# ─────────────────────────────────────────────
+
+def _get_window(pixels, w, h, x, y, ksize):
+    """Retorna lista de valores da vizinhança ksize×ksize ao redor de (x,y)."""
+    half = ksize // 2
+    window = []
+    for dy in range(-half, half+1):
+        for dx in range(-half, half+1):
+            nx = min(max(x+dx, 0), w-1)
+            ny = min(max(y+dy, 0), h-1)
+            window.append(pixels[ny*w + nx])
+    return window
 
 
-def _mean_filter_2d(img, ksize):
-    kernel = np.ones((ksize, ksize), dtype=np.float64) / (ksize * ksize)
-    result = ndimage.convolve(img.astype(np.float64), kernel, mode="reflect")
-    return np.clip(result, 0, 255).astype(np.uint8)
+def _apply_kernel_gray(img, ksize, fn):
+    """Aplica função fn(window) em cada pixel de uma imagem cinza."""
+    gray = _ensure_gray(img)
+    w, h = gray.size
+    p = _load_pixels(gray)
+    result = []
+    for y in range(h):
+        for x in range(w):
+            window = _get_window(p, w, h, x, y, ksize)
+            result.append(_clamp(fn(window)))
+    return _save_pixels(result, gray.size, 'L')
 
+
+def _apply_kernel_rgb(img, ksize, fn):
+    """Aplica função fn(window_canal) em cada canal de imagem RGB."""
+    img = _ensure_rgb(img)
+    w, h = img.size
+    p = _load_pixels(img)
+    r_ch = [px[0] for px in p]
+    g_ch = [px[1] for px in p]
+    b_ch = [px[2] for px in p]
+    result = []
+    for y in range(h):
+        for x in range(w):
+            wr = _get_window(r_ch, w, h, x, y, ksize)
+            wg = _get_window(g_ch, w, h, x, y, ksize)
+            wb = _get_window(b_ch, w, h, x, y, ksize)
+            result.append((_clamp(fn(wr)), _clamp(fn(wg)), _clamp(fn(wb))))
+    return _save_pixels(result, img.size, 'RGB')
+
+
+def _apply_kernel(img, ksize, fn):
+    if img.mode == 'RGB':
+        return _apply_kernel_rgb(img, ksize, fn)
+    return _apply_kernel_gray(img, ksize, fn)
+
+
+# ─────────────────────────────────────────────
+# 15) FILTROS MAX, MIN, MEAN
+# ─────────────────────────────────────────────
 
 def max_filter(img, ksize=3):
-    return _apply_per_channel(_max_filter_2d, img, ksize)
+    return _apply_kernel(img, ksize, max)
 
 
 def min_filter(img, ksize=3):
-    return _apply_per_channel(_min_filter_2d, img, ksize)
+    return _apply_kernel(img, ksize, min)
 
 
 def mean_filter(img, ksize=3):
-    return _apply_per_channel(_mean_filter_2d, img, ksize)
+    return _apply_kernel(img, ksize, lambda w: sum(w)/len(w))
 
 
-# ----------------------------------------------------------------------
-# 16) FILTRO MEDIANA (remoção de ruído sal-e-pimenta)
-# ----------------------------------------------------------------------
-def _median_filter_2d(img, ksize):
-    return ndimage.median_filter(img, size=ksize, mode="reflect")
-
+# ─────────────────────────────────────────────
+# 16) FILTRO MEDIANA
+# ─────────────────────────────────────────────
 
 def median_filter(img, ksize=3):
-    return _apply_per_channel(_median_filter_2d, img, ksize)
+    def median(w):
+        s = sorted(w)
+        return s[len(s)//2]
+    return _apply_kernel(img, ksize, median)
 
 
-# ----------------------------------------------------------------------
-# 17) FILTRO DE ORDEM (rank/order filter)
-# ----------------------------------------------------------------------
-def _order_filter_2d(img, ksize, rank):
-    rank = int(np.clip(rank, 0, ksize * ksize - 1))
-    return ndimage.rank_filter(img, rank=rank, size=ksize, mode="reflect")
-
+# ─────────────────────────────────────────────
+# 17) FILTRO ORDEM (RANK)
+# ─────────────────────────────────────────────
 
 def order_filter(img, ksize=3, rank=None):
-    """rank vai de 0 (=MIN) até ksize*ksize-1 (=MAX). Se None, usa a mediana."""
     if rank is None:
-        rank = (ksize * ksize) // 2
-    return _apply_per_channel(_order_filter_2d, img, ksize, rank)
+        rank = (ksize*ksize)//2
+    rank = max(0, min(rank, ksize*ksize-1))
+    def order_fn(w):
+        return sorted(w)[rank]
+    return _apply_kernel(img, ksize, order_fn)
 
 
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # 18) SUAVIZAÇÃO CONSERVATIVA
-# ----------------------------------------------------------------------
-def _conservative_smoothing_2d(img, ksize=3):
-    img = img.astype(np.int32)
-    mn = ndimage.minimum_filter(img, size=ksize, mode="reflect")
-    mx = ndimage.maximum_filter(img, size=ksize, mode="reflect")
-    out = np.where(img > mx, mx, np.where(img < mn, mn, img))
-    return np.clip(out, 0, 255).astype(np.uint8)
+# ─────────────────────────────────────────────
+
+def _conservative_fn(window):
+    center_idx = len(window)//2
+    center = window[center_idx]
+    neighbors = window[:center_idx] + window[center_idx+1:]
+    mn = min(neighbors)
+    mx = max(neighbors)
+    if center > mx:
+        return mx
+    elif center < mn:
+        return mn
+    return center
 
 
 def conservative_smoothing(img, ksize=3):
-    return _apply_per_channel(_conservative_smoothing_2d, img, ksize)
+    return _apply_kernel(img, ksize, _conservative_fn)
 
 
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # 19) FILTRO GAUSSIANO
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+
 def _gaussian_kernel(ksize, sigma):
-    ax = np.arange(-(ksize // 2), ksize // 2 + 1)
-    xx, yy = np.meshgrid(ax, ax)
-    kernel = np.exp(-(xx ** 2 + yy ** 2) / (2.0 * sigma ** 2))
-    return kernel / kernel.sum()
-
-
-def _gaussian_filter_2d(img, ksize, sigma):
-    kernel = _gaussian_kernel(ksize, sigma)
-    result = ndimage.convolve(img.astype(np.float64), kernel, mode="reflect")
-    return np.clip(result, 0, 255).astype(np.uint8)
+    half = ksize//2
+    kernel = []
+    total = 0.0
+    for y in range(-half, half+1):
+        for x in range(-half, half+1):
+            v = math.exp(-(x*x+y*y)/(2*sigma*sigma))
+            kernel.append(v)
+            total += v
+    return [v/total for v in kernel]
 
 
 def gaussian_filter(img, ksize=3, sigma=1.0):
-    return _apply_per_channel(_gaussian_filter_2d, img, ksize, sigma)
+    kernel = _gaussian_kernel(ksize, sigma)
+    def gauss_fn(window):
+        return sum(w*k for w, k in zip(window, kernel))
+    return _apply_kernel(img, ksize, gauss_fn)
 
 
-# ----------------------------------------------------------------------
-# 20) DETECÇÃO DE BORDA DE PRIMEIRA ORDEM: PREWITT e SOBEL
-# ----------------------------------------------------------------------
-PREWITT_X = np.array([[-1, 0, 1],
-                       [-1, 0, 1],
-                       [-1, 0, 1]], dtype=np.float64)
-PREWITT_Y = np.array([[-1, -1, -1],
-                       [0,  0,  0],
-                       [1,  1,  1]], dtype=np.float64)
+# ─────────────────────────────────────────────
+# CONVOLUÇÃO COM MÁSCARA (para bordas)
+# ─────────────────────────────────────────────
 
-SOBEL_X = np.array([[-1, 0, 1],
-                     [-2, 0, 2],
-                     [-1, 0, 1]], dtype=np.float64)
-SOBEL_Y = np.array([[-1, -2, -1],
-                     [0,   0,  0],
-                     [1,   2,  1]], dtype=np.float64)
+def _convolve_gray(img, kernel):
+    """Aplica uma máscara (lista) sobre imagem cinza. Retorna imagem L."""
+    gray = _ensure_gray(img)
+    w, h = gray.size
+    ksize = int(round(len(kernel)**0.5))
+    p = _load_pixels(gray)
+    result = []
+    for y in range(h):
+        for x in range(w):
+            window = _get_window(p, w, h, x, y, ksize)
+            val = sum(a*b for a, b in zip(window, kernel))
+            result.append(_clamp(abs(val)))
+    return _save_pixels(result, gray.size, 'L')
 
 
-def _edge_magnitude(gray, kx, ky):
-    gray_f = gray.astype(np.float64)
-    gx = ndimage.convolve(gray_f, kx, mode="reflect")
-    gy = ndimage.convolve(gray_f, ky, mode="reflect")
-    magnitude = np.sqrt(gx ** 2 + gy ** 2)
-    return np.clip(magnitude, 0, 255).astype(np.uint8)
+# ─────────────────────────────────────────────
+# 20) PREWITT E SOBEL
+# ─────────────────────────────────────────────
+
+PREWITT_X = [-1,0,1, -1,0,1, -1,0,1]
+PREWITT_Y = [-1,-1,-1, 0,0,0, 1,1,1]
+SOBEL_X   = [-1,0,1, -2,0,2, -1,0,1]
+SOBEL_Y   = [-1,-2,-1, 0,0,0, 1,2,1]
+
+
+def _edge_magnitude(img, kx, ky):
+    gray = _ensure_gray(img)
+    w, h = gray.size
+    p = _load_pixels(gray)
+    ksize = 3
+    result = []
+    for y in range(h):
+        for x in range(w):
+            window = _get_window(p, w, h, x, y, ksize)
+            gx = sum(a*b for a, b in zip(window, kx))
+            gy = sum(a*b for a, b in zip(window, ky))
+            mag = math.sqrt(gx*gx + gy*gy)
+            result.append(_clamp(mag))
+    return _save_pixels(result, gray.size, 'L')
 
 
 def prewitt_edge(img):
-    gray = _to_gray_2d(img)
-    return _edge_magnitude(gray, PREWITT_X, PREWITT_Y)
+    return _edge_magnitude(img, PREWITT_X, PREWITT_Y)
 
 
 def sobel_edge(img):
-    gray = _to_gray_2d(img)
-    return _edge_magnitude(gray, SOBEL_X, SOBEL_Y)
+    return _edge_magnitude(img, SOBEL_X, SOBEL_Y)
 
 
-# ----------------------------------------------------------------------
-# 21) DETECÇÃO DE BORDA DE SEGUNDA ORDEM: LAPLACIANO
-# ----------------------------------------------------------------------
-LAPLACIAN_KERNEL = np.array([[0,  1, 0],
-                              [1, -4, 1],
-                              [0,  1, 0]], dtype=np.float64)
+# ─────────────────────────────────────────────
+# 21) LAPLACIANO
+# ─────────────────────────────────────────────
 
-LAPLACIAN_KERNEL_DIAG = np.array([[1,  1, 1],
-                                   [1, -8, 1],
-                                   [1,  1, 1]], dtype=np.float64)
+LAP_4 = [0,1,0, 1,-4,1, 0,1,0]
+LAP_8 = [1,1,1, 1,-8,1, 1,1,1]
 
 
 def laplacian_edge(img, use_diagonals=False):
-    gray = _to_gray_2d(img).astype(np.float64)
-    kernel = LAPLACIAN_KERNEL_DIAG if use_diagonals else LAPLACIAN_KERNEL
-    result = ndimage.convolve(gray, kernel, mode="reflect")
-    return np.clip(np.abs(result), 0, 255).astype(np.uint8)
+    kernel = LAP_8 if use_diagonals else LAP_4
+    return _convolve_gray(img, kernel)
 
 
-# ----------------------------------------------------------------------
-# 22) OPERAÇÕES MORFOLÓGICAS (Dilatação, Erosão, Abertura, Fechamento, Contorno)
-# ----------------------------------------------------------------------
-def _structuring_element(size=3):
-    return np.ones((size, size), dtype=bool)
+# ─────────────────────────────────────────────
+# 22) OPERAÇÕES MORFOLÓGICAS
+# ─────────────────────────────────────────────
+
+def _morph_op(img, ksize, threshold, dilate):
+    binary = to_binary(img, threshold)
+    w, h = binary.size
+    p = _load_pixels(binary)
+    result = []
+    half = ksize//2
+    for y in range(h):
+        for x in range(w):
+            window = _get_window(p, w, h, x, y, ksize)
+            if dilate:
+                val = 255 if any(v == 255 for v in window) else 0
+            else:
+                val = 255 if all(v == 255 for v in window) else 0
+            result.append(val)
+    return _save_pixels(result, binary.size, 'L')
 
 
 def dilation(img, ksize=3, threshold=127):
-    bin_img = to_binary(img, threshold) > 0
-    se = _structuring_element(ksize)
-    result = ndimage.binary_dilation(bin_img, structure=se)
-    return np.where(result, 255, 0).astype(np.uint8)
+    return _morph_op(img, ksize, threshold, dilate=True)
 
 
 def erosion(img, ksize=3, threshold=127):
-    bin_img = to_binary(img, threshold) > 0
-    se = _structuring_element(ksize)
-    result = ndimage.binary_erosion(bin_img, structure=se)
-    return np.where(result, 255, 0).astype(np.uint8)
+    return _morph_op(img, ksize, threshold, dilate=False)
 
 
 def opening(img, ksize=3, threshold=127):
-    """Abertura = Erosão seguida de Dilatação."""
-    bin_img = to_binary(img, threshold) > 0
-    se = _structuring_element(ksize)
-    eroded = ndimage.binary_erosion(bin_img, structure=se)
-    result = ndimage.binary_dilation(eroded, structure=se)
-    return np.where(result, 255, 0).astype(np.uint8)
+    """Abertura = Erosão → Dilatação."""
+    eroded = erosion(img, ksize, threshold)
+    return dilation(eroded, ksize, threshold)
 
 
 def closing(img, ksize=3, threshold=127):
-    """Fechamento = Dilatação seguida de Erosão."""
-    bin_img = to_binary(img, threshold) > 0
-    se = _structuring_element(ksize)
-    dilated = ndimage.binary_dilation(bin_img, structure=se)
-    result = ndimage.binary_erosion(dilated, structure=se)
-    return np.where(result, 255, 0).astype(np.uint8)
+    """Fechamento = Dilatação → Erosão."""
+    dilated = dilation(img, ksize, threshold)
+    return erosion(dilated, ksize, threshold)
 
 
 def morphological_contour(img, ksize=3, threshold=127):
-    """Contorno = Imagem original - Erosão (borda dos objetos)."""
-    bin_img = to_binary(img, threshold) > 0
-    se = _structuring_element(ksize)
-    eroded = ndimage.binary_erosion(bin_img, structure=se)
-    contour = np.logical_and(bin_img, np.logical_not(eroded))
-    return np.where(contour, 255, 0).astype(np.uint8)
+    """Contorno = Original - Erosão."""
+    binary = to_binary(img, threshold)
+    eroded = erosion(binary, ksize, threshold)
+    p_orig = _load_pixels(binary)
+    p_ero  = _load_pixels(eroded)
+    result = [255 if (a == 255 and b == 0) else 0
+              for a, b in zip(p_orig, p_ero)]
+    return _save_pixels(result, binary.size, 'L')
 
 
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # RECORTE DE REGIÃO
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
+
 def crop_image(img, x1, y1, x2, y2):
-    """Recorta a região retangular definida por (x1,y1) -> (x2,y2).
-    x = coluna, y = linha. Valores são clampados às dimensões da imagem."""
-    h, w = img.shape[0], img.shape[1]
-    x1 = int(np.clip(x1, 0, w - 1))
-    x2 = int(np.clip(x2, x1 + 1, w))
-    y1 = int(np.clip(y1, 0, h - 1))
-    y2 = int(np.clip(y2, y1 + 1, h))
-    if img.ndim == 3:
-        return img[y1:y2, x1:x2, :].copy()
-    return img[y1:y2, x1:x2].copy()
+    """Recorta a região (x1,y1) → (x2,y2) da imagem."""
+    w, h = img.size
+    x1 = max(0, min(int(x1), w-1))
+    y1 = max(0, min(int(y1), h-1))
+    x2 = max(x1+1, min(int(x2), w))
+    y2 = max(y1+1, min(int(y2), h))
+    return img.crop((x1, y1, x2, y2))
 
 
-# ----------------------------------------------------------------------
+# ─────────────────────────────────────────────
 # COMPRESSÃO DE IMAGENS
-# ----------------------------------------------------------------------
-import io
+# ─────────────────────────────────────────────
 
 def compress_image(img, quality=50):
-    """Comprime a imagem usando JPEG (quality 1-95) e retorna o array
-    descomprimido — o efeito da compressão fica visível nos artefatos.
-    Também retorna o tamanho em bytes antes e depois."""
-    pil_img = array_to_pil(img)
-    if pil_img.mode != "RGB":
-        pil_img = pil_img.convert("RGB")
+    """Comprime com JPEG e retorna imagem + estatísticas."""
+    if img.mode != 'RGB':
+        img = img.convert('RGB')
+    quality = max(1, min(95, int(quality)))
 
-    # tamanho original (PNG sem perdas)
     buf_orig = io.BytesIO()
-    pil_img.save(buf_orig, format="PNG")
+    img.save(buf_orig, format='PNG')
     size_orig = buf_orig.tell()
 
-    # compressão JPEG com a qualidade escolhida
     buf_comp = io.BytesIO()
-    quality = int(np.clip(quality, 1, 95))
-    pil_img.save(buf_comp, format="JPEG", quality=quality)
+    img.save(buf_comp, format='JPEG', quality=quality)
     size_comp = buf_comp.tell()
 
-    # decodifica de volta para mostrar os artefatos
     buf_comp.seek(0)
-    result = np.array(Image.open(buf_comp))
+    result = Image.open(buf_comp).copy()
 
-    ratio = (1 - size_comp / size_orig) * 100
+    ratio = (1 - size_comp/size_orig) * 100
     return result, size_orig, size_comp, ratio
