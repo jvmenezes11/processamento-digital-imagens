@@ -5,26 +5,22 @@ from tkinter import ttk, filedialog, messagebox
 from PIL import Image, ImageTk
 import processing as proc
 
-# ─────────────────────────────────────────────
-# TEMA
-# ─────────────────────────────────────────────
-BG        = "#191c29"
-PANEL     = "#23273a"
-PANEL_ALT = "#2e3349"
-ACCENT    = "#8b5cf6"
-ACCENT2   = "#22d3ee"
-ACCENT_DK = "#6d3fd1"
-TEXT      = "#eef0f7"
-TEXT_DIM  = "#9098b5"
-PREVIEW   = "#11131c"
+
+BG        = "#ffffff"
+PANEL     = "#f7f6fb"
+PANEL_ALT = "#ece8f9"
+ACCENT    = "#7c3aed"
+ACCENT2   = "#ec4899"
+ACCENT_DK = "#5b21b6"
+TEXT      = "#1f2233"
+TEXT_DIM  = "#6b7280"
+PREVIEW   = "#f1eef9"
+HEADER    = "#ffffff"
 FONT      = "Segoe UI"
 
 PREV_W, PREV_H = 280, 280
 
 
-# ─────────────────────────────────────────────
-# STYLE SETUP
-# ─────────────────────────────────────────────
 def setup_style(root):
     s = ttk.Style(root)
     try: s.theme_use("clam")
@@ -48,6 +44,15 @@ def setup_style(root):
     s.map("A.TButton", background=[("active", ACCENT_DK), ("disabled", PANEL_ALT)],
                        foreground=[("disabled", TEXT_DIM)])
 
+    s.configure("Cat.TButton", background=PANEL_ALT, foreground=ACCENT2,
+                font=(FONT,9,"bold"), borderwidth=0, padding=(10,6))
+    s.map("Cat.TButton", background=[("active", ACCENT_DK)],
+                         foreground=[("active", "#fff")])
+
+    s.configure("CatSel.TButton", background=ACCENT, foreground="#fff",
+                font=(FONT,9,"bold"), borderwidth=0, padding=(10,6))
+    s.map("CatSel.TButton", background=[("active", ACCENT_DK)])
+
     s.configure("TCombobox", fieldbackground=PREVIEW, background=PANEL_ALT,
                 foreground=TEXT, arrowcolor=ACCENT, padding=4)
     s.map("TCombobox", fieldbackground=[("readonly", PREVIEW)],
@@ -65,9 +70,7 @@ def setup_style(root):
     root.option_add("*TCombobox*Listbox.selectBackground", ACCENT_DK)
 
 
-# ─────────────────────────────────────────────
-# WIDGET: SLOT DE IMAGEM
-# ─────────────────────────────────────────────
+
 class ImageSlot(ttk.LabelFrame):
     def __init__(self, master, title):
         super().__init__(master, text=title, padding=10)
@@ -164,11 +167,8 @@ class ResultSlot(ttk.LabelFrame):
             messagebox.showerror("Erro", str(e))
 
 
-# ─────────────────────────────────────────────
-# PAINEL DE CONTROLES DINÂMICOS
-# ─────────────────────────────────────────────
+
 class ControlPanel(ttk.LabelFrame):
-    """Mostra sliders/entradas de acordo com a operação selecionada."""
     def __init__(self, master, on_apply):
         super().__init__(master, text="⚙️  Parâmetros", padding=12)
         self.on_apply = on_apply
@@ -250,13 +250,6 @@ class ControlPanel(ttk.LabelFrame):
                                   fmt="{:.1f}")
             elif p == "use_diag":
                 self._check_row("Usar diagonais (8-vizinhos)", "use_diag", False)
-            elif p == "crop":
-                self._entry_row("X1 (col início):", "crop_x1", 0)
-                self._entry_row("Y1 (lin início):", "crop_y1", 0)
-                self._entry_row("X2 (col fim):",   "crop_x2", 200)
-                self._entry_row("Y2 (lin fim):",   "crop_y2", 200)
-            elif p == "quality":
-                self._slider_row("Qualidade JPEG (1–95):", "quality", 1, 95, 50)
 
     def get_params(self):
         result = {}
@@ -273,9 +266,7 @@ class ControlPanel(ttk.LabelFrame):
         return result
 
 
-# ─────────────────────────────────────────────
-# OPERAÇÕES
-# ─────────────────────────────────────────────
+
 OPERATIONS = {
     "── Selecione uma operação ──": None,
 
@@ -328,19 +319,27 @@ OPERATIONS = {
     "Abertura":   {"fn": "opening",              "img2": False, "params": ["ksize","threshold_int"]},
     "Fechamento": {"fn": "closing",              "img2": False, "params": ["ksize","threshold_int"]},
     "Contorno":   {"fn": "morphological_contour","img2": False, "params": ["ksize","threshold_int"]},
-
-    "━━ OUTRAS ━━": None,
-    "Recorte de Região":      {"fn": None, "img2": False, "params": ["crop"],    "special": "crop"},
-    "Compressão JPEG":        {"fn": None, "img2": False, "params": ["quality"], "special": "compress"},
 }
 
-# remove separadores da lista do combobox
+
 OP_KEYS = list(OPERATIONS.keys())
 
 
-# ─────────────────────────────────────────────
-# APP PRINCIPAL
-# ─────────────────────────────────────────────
+def _build_categories():
+    cats = {}
+    current = None
+    for key, val in OPERATIONS.items():
+        if val is None and key.startswith("━━"):
+            current = key.strip("━ ")
+            cats[current] = []
+        elif val is not None and current:
+            cats[current].append(key)
+    return cats
+
+CATEGORIES = _build_categories()
+
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -353,19 +352,20 @@ class App(tk.Tk):
     # ── LAYOUT ───────────────────────────────
     def _build(self):
         # cabeçalho
-        hdr = tk.Frame(self, bg="#15182a")
+        hdr = tk.Frame(self, bg=HEADER)
         hdr.pack(fill="x")
-        tk.Frame(hdr, bg=ACCENT, height=4).pack(fill="x")
-        inner = tk.Frame(hdr, bg="#15182a")
+        bar = tk.Frame(hdr, bg=ACCENT, height=4)
+        bar.pack(fill="x")
+        tk.Frame(bar, bg=ACCENT2, height=4, width=140).place(relx=1.0, x=0, anchor="ne")
+        inner = tk.Frame(hdr, bg=HEADER)
         inner.pack(fill="x", padx=20, pady=14)
-        tk.Label(inner, text="🖼️", bg="#15182a", fg=TEXT,
+        tk.Label(inner, text="🖼️", bg=HEADER, fg=ACCENT,
                  font=(FONT,26)).pack(side="left", padx=(0,12))
-        txt = tk.Frame(inner, bg="#15182a")
+        txt = tk.Frame(inner, bg=HEADER)
         txt.pack(side="left")
         tk.Label(txt, text="Processamento Digital de Imagens",
-                 bg="#15182a", fg=TEXT, font=(FONT,19,"bold")).pack(anchor="w")
-        tk.Label(txt, text="Aritmética  •  Lógica  •  Intensidade  •  Filtragem Espacial  •  Morfologia",
-                 bg="#15182a", fg=ACCENT2, font=(FONT,10,"bold")).pack(anchor="w")
+                 bg=HEADER, fg=TEXT, font=(FONT,19,"bold")).pack(anchor="w")
+        tk.Frame(hdr, bg=PANEL_ALT, height=1).pack(fill="x")
 
         # slots de imagem
         top = ttk.Frame(self, padding=12)
@@ -403,29 +403,40 @@ class App(tk.Tk):
         self.ctrl = ControlPanel(ops_frame, self._apply)
         self.ctrl.pack(fill="x", pady=8)
 
+        # categorias (atalho para filtrar o combobox de operações)
+        cat_frame = ttk.Frame(ops_frame, style="P.TFrame")
+        cat_frame.pack(fill="x", pady=(8,8))
+        ttk.Label(cat_frame, text="Categorias:", style="P.TLabel").pack(side="left", padx=(0,8))
+        self.cat_buttons = {}
+        all_btn = ttk.Button(cat_frame, text="Todas", style="CatSel.TButton",
+                             command=lambda: self._filter_category(None))
+        all_btn.pack(side="left", padx=3, pady=3)
+        self.cat_buttons[None] = all_btn
+        for cat in CATEGORIES:
+            b = ttk.Button(cat_frame, text=cat.title(), style="Cat.TButton",
+                           command=lambda c=cat: self._filter_category(c))
+            b.pack(side="left", padx=3, pady=3)
+            self.cat_buttons[cat] = b
+
         # botão aplicar
         btn_row = ttk.Frame(ops_frame, style="P.TFrame")
         btn_row.pack(fill="x", pady=(4,0))
         ttk.Button(btn_row, text="▶  Aplicar operação",
                    command=self._apply, style="A.TButton").pack(side="left", padx=(0,10))
 
-        # status
-        self.status = tk.Text(ops_frame, height=3, wrap="word",
-                              bg=PREVIEW, fg=TEXT, relief="flat",
-                              font=(FONT,10), padx=10, pady=8,
-                              highlightthickness=1, highlightbackground=PANEL_ALT)
-        self.status.pack(fill="x", pady=(8,0))
-        self._set_status("Carregue uma imagem, selecione a operação e clique em ▶ Aplicar.")
+    # ── CATEGORIAS ────────────────────────────
+    def _filter_category(self, cat):
+        values = OP_KEYS if cat is None else ["── Selecione uma operação ──"] + CATEGORIES[cat]
+        self.combo["values"] = values
+        self.op_var.set(values[0])
+        self.ctrl.clear()
+        for c, btn in self.cat_buttons.items():
+            btn.configure(style="CatSel.TButton" if c == cat else "Cat.TButton")
 
     # ── OPERAÇÃO ──────────────────────────────
     def _on_op_change(self, event=None):
         key = self.op_var.get()
         self.ctrl.setup_for(key)
-        op = OPERATIONS.get(key)
-        if op and op.get("img2"):
-            self._set_status("⚠️  Esta operação requer Imagem 1 E Imagem 2 carregadas.")
-        else:
-            self._set_status("Ajuste os parâmetros e clique em ▶ Aplicar operação.")
 
     def _apply(self):
         key = self.op_var.get()
@@ -441,32 +452,8 @@ class App(tk.Tk):
             return
 
         params = self.ctrl.get_params()
-        special = op.get("special")
 
         try:
-            # ── especiais ──
-            if special == "crop":
-                x1 = int(float(params.get("crop_x1",0)))
-                y1 = int(float(params.get("crop_y1",0)))
-                x2 = int(float(params.get("crop_x2",200)))
-                y2 = int(float(params.get("crop_y2",200)))
-                result = proc.crop_image(self.slot1.image, x1, y1, x2, y2)
-                self.result.show(result)
-                w,h = result.size
-                self._set_status(f"✅ Recorte: ({x1},{y1}) → ({x2},{y2})  |  Tamanho: {w}×{h} px")
-                return
-
-            if special == "compress":
-                q = int(params.get("quality",50))
-                result, s_orig, s_comp, ratio = proc.compress_image(self.slot1.image, q)
-                self.result.show(result)
-                self._set_status(
-                    f"✅ Compressão JPEG  |  Qualidade: {q}%\n"
-                    f"Original: {s_orig/1024:.1f} KB  →  Comprimido: {s_comp/1024:.1f} KB  "
-                    f"|  Redução: {ratio:.1f}%")
-                return
-
-            # ── operações normais ──
             fn = getattr(proc, op["fn"])
 
             # monta kwargs
@@ -501,7 +488,6 @@ class App(tk.Tk):
                 result = fn(self.slot1.image, **kwargs)
 
             self.result.show(result)
-            self._set_status(f"✅ Operação aplicada: {key}")
 
         except Exception as e:
             messagebox.showerror("Erro ao processar", str(e))
@@ -529,13 +515,6 @@ class App(tk.Tk):
 
         tk.Label(win, text="← sombras                          meios-tons                          luzes →",
                  bg=BG, fg=TEXT_DIM, font=(FONT,9)).pack(pady=(0,12))
-
-    # ── STATUS ────────────────────────────────
-    def _set_status(self, text):
-        self.status.config(state="normal")
-        self.status.delete("1.0","end")
-        self.status.insert("1.0", text)
-        self.status.config(state="disabled")
 
 
 if __name__ == "__main__":
